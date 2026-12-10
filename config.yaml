@@ -7,7 +7,7 @@
 # Schema version of this file. The installers copy it to seed config.yaml, and
 # `hermes update` uses it to know which one-time migrations the file already
 # has. Hermes manages it: do not copy it into another config.
-_config_version: 50
+_config_version: 57
 
 # =============================================================================
 # Database Configuration
@@ -79,6 +79,12 @@ plugins:
 # deferred tools with one-line descriptions measured ~2,097 tokens (2,000 drops
 # it to bare names). Caps the worst case below the 4,000 default. Activation
 # itself is never budget-gated.
+  enabled:
+    - google
+    - hermes-mobile-app-connector
+    - qqbot
+    - weixin
+  disabled: []
 tools:
   tool_search:
     enabled: "auto"        # defer MCP tools whenever any are registered
@@ -323,8 +329,6 @@ browser:
   # Let an authenticated browser extension register as the controller for an
   # existing Hermes session. Disabled by default. Local API registration also
   # requires the API server bearer key to be configured.
-  extension_control:
-    enabled: false
 
   # Maximum characters of snapshot content before truncate-and-store.
   # Increase for long pages (for example, documentation or financial reports),
@@ -574,8 +578,6 @@ compression:
 # Anthropic supports two TTL tiers for cached prefixes: "5m" (default) and
 # "1h". Other values are ignored and "5m" is used.
 #
-prompt_caching:
-  cache_ttl: "5m" # use "1h" for long sessions with pauses between turns
 
 # =============================================================================
 # Auxiliary Models (Advanced — Experimental)
@@ -1183,7 +1185,7 @@ gateway:
 #
 platform_toolsets:
   cli: [hermes-cli]
-  telegram: [file, skills, browser-use, memory, code_execution, terminal, web, clarify, vision]
+  telegram: [file, skills, browser, memory, code_execution, terminal, web, clarify, vision]
   discord: [hermes-discord]
   whatsapp: [hermes-whatsapp]
   slack: [hermes-slack]
@@ -1608,8 +1610,6 @@ code_execution:
 # =============================================================================
 # The delegate_task tool spawns child agents with isolated context.
 # Supports single tasks and batch mode (default 3 parallel, configurable).
-delegation:
-  max_iterations: 250                         # Max tool-calling turns per child (default: 250)
   # max_concurrent_children: 10               # Max parallel child agents per batch (default: 10, floor: 1, no ceiling).
                                               # WARNING: values above 10 multiply API cost linearly.
   # max_spawn_depth: 1                        # Delegation tree depth cap (range: 1-3, default: 1 = flat).
@@ -2231,3 +2231,8 @@ auxiliary:
     reasoning_effort: none
   vision:
     reasoning_effort: none
+_default_plugins_installed:
+  - google
+  - hermes-mobile-app-connector
+  - qqbot
+  - weixin
