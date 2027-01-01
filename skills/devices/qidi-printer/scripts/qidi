@@ -1,0 +1,264 @@
+#!/usr/bin/env node
+// qidi — one-shot stdio MCP client for borgels/mcp-server-qidi (QIDI Plus 5 / X-Plus5).
+// No resident MCP server: each call spawns the server, sends the request, exits.
+// Usage: qidi status | snapshot [-o FILE] [--light] | watch [--interval N] [--for M]
+//        qidi console [N] | light on|off | pause | resume | cancel <file> | estop
+//        qidi tools | describe <tool> | call <tool> [JSON | @file]
+import { spawn } from 'node:child_process';
+import { readFileSync, writeFileSync, mkdirSync, realpathSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { homedir } from 'node:os';
+
+const HOME = homedir();
+const ENV_FILE = process.env.QIDI_ENV_FILE || join(HOME, '.config/qidi-printer.env');
+const SERVER = join(HOME, '.local/share/qidi-mcp/server/dist/transports/stdio.js');
+const DEFAULT_SNAPSHOT = '/tmp/opencode/qidi-snapshot.jpg';
+
+function loadEnvFile() {
+  const out = {};
+  try {
+    for (const line of readFileSync(ENV_FILE, 'utf8').split('\n')) {
+      const t = line.trim();
+      if (!t || t.startsWith('#')) continue;
+      const i = t.indexOf('=');
+      if (i < 0) continue;
+      out[t.slice(0, i).trim()] = t.slice(i + 1).trim();
+    }
+  } catch { /* file optional */ }
+  return { ...out, ...process.env };
+}
+
+class Session {
+  constructor() {
+    this.nextId = 0;
+    this.pending = new Map();
+    this.buf = '';
+    this.child = spawn(process.execPath, [SERVER], {
+      env: loadEnvFile(),
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    this.child.stdout.setEncoding('utf8');
+    this.child.stderr.setEncoding('utf8');
+    this.child.stdout.on('data', (chunk) => {
+      this.buf += chunk;
+      let i;
+      while ((i = this.buf.indexOf('\n')) >= 0) {
+        const line = this.buf.slice(0, i).trim();
+        this.buf = this.buf.slice(i + 1);
+        if (!line) continue;
+        let msg;
+        try { msg = JSON.parse(line); } catch { continue; }
+        if (msg.id !== undefined && this.pending.has(msg.id)) {
+          const { resolve: res, reject: rej } = this.pending.get(msg.id);
+          this.pending.delete(msg.id);
+          if (msg.error) rej(new Error(msg.error.message || JSON.stringify(msg.error)));
+          else res(msg.result);
+        }
+      }
+    });
+    this.stderr = '';
+    this.child.stderr.on('data', (d) => { this.stderr += d; });
+    this.child.on('exit', (code) => {
+      for (const { reject } of this.pending.values()) reject(new Error(`server exited (${code}): ${this.stderr.trim().slice(-400)}`));
+      this.pending.clear();
+    });
+  }
+  request(method, params, timeoutMs = 30000) {
+    const id = ++this.nextId;
+    return new Promise((res, rej) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        rej(new Error(`timeout after ${timeoutMs} ms: ${method}`));
+      }, timeoutMs);
+      this.pending.set(id, {
+        resolve: (v) => { clearTimeout(timer); res(v); },
+        reject: (e) => { clearTimeout(timer); rej(e); },
+      });
+      this.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    });
+  }
+  notify(method, params) {
+    this.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method, params }) + '\n');
+  }
+  async init() {
+    await this.request('initialize', {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'qidi-cli', version: '1.0.0' },
+    });
+    this.notify('notifications/initialized', {});
+  }
+  async call(name, args = {}) {
+    return this.request('tools/call', { name, arguments: args }, 60000);
+  }
+  async listTools() {
+    return this.request('tools/list', {});
+  }
+  close() {
+    try { this.child.stdin.end(); } catch {}
+    setTimeout(() => { try { this.child.kill('SIGTERM'); } catch {} }, 200).unref();
+  }
+}
+
+function textOf(result) {
+  const parts = (result?.content || []).filter((c) => c.type === 'text').map((c) => c.text);
+  return parts.join('\n');
+}
+
+function printResult(result) {
+  if (result?.isError) {
+    process.stderr.write((textOf(result) || 'error') + '\n');
+    process.exitCode = 1;
+    return;
+  }
+  const t = textOf(result);
+  try {
+    const obj = JSON.parse(t);
+    console.log(JSON.stringify(obj, null, 2));
+  } catch {
+    console.log(t);
+  }
+}
+
+function fmtStatus(s) {
+  if (!s || typeof s !== 'object') return String(s);
+  const lines = [];
+  lines.push(`state: ${s.state ?? '?'}${s.klippy && s.klippy !== 'ready' ? ` (klippy ${s.klippy})` : ''}  file: ${s.file ?? '-'}`);
+  const bits = [];
+  if (s.progressPercent !== undefined) bits.push(`progress: ${s.progressPercent}%`);
+  if (s.layer) bits.push(`layer: ${s.layer}`);
+  if (s.elapsedMinutes !== undefined) bits.push(`elapsed: ${s.elapsedMinutes} min`);
+  if (s.remainingMinutesEstimate !== undefined) bits.push(`remaining: ~${s.remainingMinutesEstimate} min`);
+  if (bits.length) lines.push(bits.join('  '));
+  const t = s.temperatures || {};
+  const temps = ['nozzle', 'bed', 'chamber'].filter((k) => t[k]).map((k) => `${k} ${t[k].current}/${t[k].target} °C`);
+  if (temps.length) lines.push(temps.join('  '));
+  const extras = [];
+  if (s.light !== undefined) extras.push(`light: ${s.light ? 'on' : 'off'}`);
+  if (s.loadedBoxSlot) extras.push(`box slot: ${s.loadedBoxSlot}`);
+  if (s.message) extras.push(`message: ${s.message}`);
+  if (extras.length) lines.push(extras.join('  '));
+  if (lines.length === 1) return JSON.stringify(s, null, 2);
+  return lines.join('\n');
+}
+
+async function main() {
+  const [cmd, ...rest] = process.argv.slice(2);
+  if (!cmd || cmd === '-h' || cmd === '--help') {
+    console.log(`qidi — QIDI Plus 5 (X-Plus5) printer via mcp-server-qidi
+
+  qidi status                          state, file, progress, temps, Box slot
+  qidi snapshot [-o FILE] [--light]    save chamber webcam JPEG (default ${DEFAULT_SNAPSHOT})
+  qidi watch [--interval N] [--for M]  print status every N s for M minutes (default 10 s, forever)
+  qidi console [N]                     last printer console lines
+  qidi light on|off                    chamber light
+  qidi pause | resume | estop          print control
+  qidi cancel <filename>               cancel the running file (exact name)
+  qidi tools                           list the server's tools
+  qidi describe <tool>                 one tool's input schema
+  qidi call <tool> [JSON | @file]      any tool, e.g. qidi call qidi_printer_status '{}'
+`);
+    return;
+  }
+
+  const s = new Session();
+  await s.init();
+  try {
+    switch (cmd) {
+      case 'status': {
+        const r = await s.call('qidi_printer_status', {});
+        if (r.isError) return printResult(r);
+        const t = textOf(r);
+        let obj;
+        try { obj = JSON.parse(t); } catch { obj = null; }
+        console.log(obj ? fmtStatus(obj) : t);
+        break;
+      }
+      case 'snapshot': {
+        let out = DEFAULT_SNAPSHOT, light = false;
+        for (let i = 0; i < rest.length; i++) {
+          if (rest[i] === '-o') out = rest[++i];
+          else if (rest[i] === '--light') light = true;
+        }
+        const r = await s.call('qidi_snapshot', light ? { light: true } : {});
+        const img = (r.content || []).find((c) => c.type === 'image');
+        if (!img) return printResult(r);
+        mkdirSync(dirname(out), { recursive: true });
+        writeFileSync(out, Buffer.from(img.data, 'base64'));
+        console.log(out);
+        break;
+      }
+      case 'watch': {
+        let interval = 10, forMin = null;
+        for (let i = 0; i < rest.length; i++) {
+          if (rest[i] === '--interval') interval = Number(rest[++i]) || 10;
+          else if (rest[i] === '--for') forMin = Number(rest[++i]) || 10;
+        }
+        const end = forMin ? Date.now() + forMin * 60000 : Infinity;
+        do {
+          const r = await s.call('qidi_printer_status', {});
+          const t = textOf(r);
+          let line;
+          try { line = fmtStatus(JSON.parse(t)); } catch { line = t; }
+          console.log(`[${new Date().toISOString()}] ${line}`);
+          if (Date.now() >= end) break;
+          await new Promise((r2) => setTimeout(r2, interval * 1000));
+        } while (true);
+        break;
+      }
+      case 'console': {
+        const r = await s.call('qidi_console', rest[0] ? { count: Number(rest[0]) } : {});
+        printResult(r);
+        break;
+      }
+      case 'light': {
+        const on = (rest[0] || '').toLowerCase() === 'on';
+        const r = await s.call('qidi_set_light', { on });
+        printResult(r);
+        break;
+      }
+      case 'pause': printResult(await s.call('qidi_pause_print', {})); break;
+      case 'resume': printResult(await s.call('qidi_resume_print', {})); break;
+      case 'cancel': {
+        if (!rest[0]) { process.stderr.write('usage: qidi cancel <filename>\n'); process.exitCode = 2; break; }
+        printResult(await s.call('qidi_cancel_print', { filename: rest[0] }));
+        break;
+      }
+      case 'estop': printResult(await s.call('qidi_emergency_stop', {})); break;
+      case 'tools': {
+        const r = await s.listTools();
+        for (const t of r.tools || []) {
+          const d = (t.description || '').split('\n')[0].slice(0, 140);
+          console.log(`${t.name.padEnd(26)} ${d}`);
+        }
+        break;
+      }
+      case 'describe': {
+        if (!rest[0]) { process.stderr.write('usage: qidi describe <tool>\n'); process.exitCode = 2; break; }
+        const r = await s.listTools();
+        const t = (r.tools || []).find((x) => x.name === rest[0]);
+        if (!t) { process.stderr.write(`no tool ${rest[0]}\n`); process.exitCode = 1; break; }
+        console.log(JSON.stringify({ name: t.name, description: t.description, inputSchema: t.inputSchema }, null, 2));
+        break;
+      }
+      case 'call': {
+        if (!rest[0]) { process.stderr.write('usage: qidi call <tool> [JSON | @file]\n'); process.exitCode = 2; break; }
+        let args = {};
+        if (rest[1]) {
+          const raw = rest[1].startsWith('@') ? readFileSync(rest[1].slice(1), 'utf8') : rest[1];
+          args = JSON.parse(raw);
+        }
+        const r = await s.call(rest[0], args);
+        printResult(r);
+        break;
+      }
+      default:
+        process.stderr.write(`unknown command: ${cmd}\n`);
+        process.exitCode = 2;
+    }
+  } finally {
+    s.close();
+  }
+}
+
+main().catch((e) => { process.stderr.write(String(e.message || e) + '\n'); process.exitCode = 1; });

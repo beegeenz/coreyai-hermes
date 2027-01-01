@@ -85,3 +85,7 @@ models_dev_cache.json
 # because the curator will not regenerate it and a lost copy means re-deriving
 # nine marketplaces' worth of measured behaviour.
 !/skills/ecommerce-product-search/
+# Hand-authored device-control skills (QIDI Plus 5 printer). Whole category is
+# ours; the qidi script wraps the host's mcp-server-qidi install (mounted in
+# ~/hermes/docker-compose.yml), so the skill only carries the SKILL.md + wrapper.
+!/skills/devices/
