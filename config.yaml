@@ -7,7 +7,7 @@
 # Schema version of this file. The installers copy it to seed config.yaml, and
 # `hermes update` uses it to know which one-time migrations the file already
 # has. Hermes manages it: do not copy it into another config.
-_config_version: 57
+_config_version: 61
 
 # =============================================================================
 # Database Configuration
@@ -1206,11 +1206,19 @@ platforms:
     # Only reply in the group when addressed (wake word / @mention / reply / /cmd@bot).
     # Flip to false to have the bot answer every message in the group instead.
     require_mention: true
+    # Owner's user ID: allow private-chat (DM) messages as well as group traffic.
+    allow_from: ["8918476948"]
     extra:
       group_allow_from: ["8918476948"]
       allowed_chats: ["-5184541199"]
       mention_patterns:
         - '(?i)(^|\s)corey\b'
+    enabled: true
+    home_channel:
+      platform: telegram
+      chat_id: '8918476948'
+      name: Brian Groen
+      user_id: '8918476948'
 
 # --- Email platform (added 2026-10-16) ---------------------------------------
 # Address, host, allowlist and authserv-id all live in .env (EMAIL_*) rather
@@ -2236,3 +2244,5 @@ _default_plugins_installed:
   - hermes-mobile-app-connector
   - qqbot
   - weixin
+voice:
+  voice_chat_mode: chained
